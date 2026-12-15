@@ -1,0 +1,284 @@
+================================================================================
+BLUEPRINT & SPESIFIKASI FINAL PROYEK: Elsantri PAYMENT GATEWAY (PULL MIDDLEWARE)
+================================================================================
+Dokumen ini adalah rujukan utama arsitektur, struktur database, kontrak API,
+mekanisme sinkronisasi, dan aturan pengembangan proyek Laravel sebagai jembatan
+integrasi pembayaran antara Vendor Perbankan, Server GCP, dan VPS Aplikasi
+Registrasi Ujian.
+
+--------------------------------------------------------------------------------
+1. PERAN & ARSITEKTUR SISTEM (SKEMA PULL API)
+--------------------------------------------------------------------------------
+- Nama Layanan     : Elsantri Payment Gateway (API-Only Pull Middleware)
+- Lokasi Server    : Google Cloud Platform (GCP) Compute Engine (Region Jakarta /
+                     asia-southeast2, e2-small 2 GB RAM) dengan 1 IP Publik
+                     Statis & Subdomain HTTPS internal.
+- Stack Teknologi  : Laravel 11, PHP 8.3 (FPM), Nginx, Supervisor, MariaDB/MySQL.
+- Alur Kerja Utama :
+  1. [Server GCP] secara aktif menarik (Pull / HTTP GET) data santri dan
+     riwayat transaksi angsuran dari API milik [Vendor Bank] menggunakan IP
+     Statis GCP yang sudah terdaftar di whitelist firewall vendor.
+  2. [Server GCP] memvalidasi respons JSON, menyimpan setiap transaksi angsuran
+     secara atomik ke 5 tabel di database lokal GCP (menggunakan `id_transaksi`
+     sebagai kunci unik anti-duplikasi), serta mencatat `last_synced_at`.
+  3. [Server GCP] langsung meneruskan (forward) baris transaksi baru ke API
+     internal di [VPS Aplikasi Registrasi Ujian] agar tabel lokal (`santri`,
+     `bayar_utap`, `bayar_spp`, `bayar_lain`) selalu terbarui.
+  4. Jika [VPS Aplikasi Registrasi Ujian] sempat tidak dapat dihubungi,
+     Scheduler di GCP otomatis mengirim ulang data tertunda setiap menit.
+  5. Di sisi [VPS Aplikasi Registrasi], halaman daftar peserta per kelas
+     membaca langsung database lokal dengan cepat tanpa memanggil API eksternal,
+     mengandalkan pembaruan otomatis tiap 5–10 detik pada masa registrasi.
+
+--------------------------------------------------------------------------------
+2. ENAM FITUR INTI YANG WAJIB DIBANGUN
+--------------------------------------------------------------------------------
+1. Penarik Data Terjadwal Dua Mode (Dual-Mode Polling Engine)
+   - Mode Normal (hari biasa di luar jadwal ujian): menarik pembaruan data
+     setiap 15–30 menit sekali via Laravel Scheduler (cron).
+   - Mode Sibuk / PEAK (masa registrasi ujian dibuka): menarik pembaruan data
+     setiap 5–10 detik sekali via worker Supervisor (dilengkapi Cache::lock /
+     withoutOverlapping agar antrean penarikan tidak pernah bertumpuk).
+2. Tarik Data Awal / Backfill (Command CLI)
+   Perintah Artisan (`php artisan sinkron:tarik-awal --tapel=2026/2027`) yang
+   dijalankan sebelum pendaftaran ujian dibuka untuk menyedot seluruh riwayat
+   transaksi angsuran santri yang sudah masuk sebelumnya (paginasi bertahap).
+3. Penyimpanan 5 Tabel Per-Transaksi Angsuran (Transactional DB)
+   Menyimpan jejak sinkronisasi di `sync_logs` serta melakukan `updateOrCreate`
+   ke `santri`, `bayar_utap`, `bayar_spp`, dan `bayar_lain` berdasarkan
+   `id_transaksi` unik dari vendor (1 kali angsuran = 1 baris transaksi).
+4. Penerus Otomatis ke VPS Registrasi (Registration Forwarder)
+   Mengirim baris data santri & transaksi angsuran baru ke endpoint internal
+   VPS Aplikasi Registrasi Ujian menggunakan header `X-Internal-Token`.
+5. Kirim Ulang Otomatis ke VPS (Auto-Retry Scheduler)
+   Command Artisan terjadwal setiap menit (`php artisan sinkron:kirim-ulang`)
+   untuk memproses baris `sync_logs` yang belum sukses diteruskan ke VPS
+   (`forwarded_at IS NULL`) dengan jeda bertingkat (exponential backoff).
+6. Keamanan Jalur Internal, Switch Mode & Health Check
+   Proteksi IP Whitelist VPS + `X-Internal-Token` untuk seluruh rute internal,
+   endpoint untuk mengganti mode Normal/PEAK, serta `GET /api/v1/health`.
+
+--------------------------------------------------------------------------------
+3. STRUKTUR DATABASE MASTER (5 TABEL DI GCP — MODEL PER-ANGSURAN)
+--------------------------------------------------------------------------------
+Semua tabel menggunakan engine InnoDB (utf8mb4).
+
+TABEL 1: `sync_logs` (Riwayat Sinkronisasi, Cursor Waktu & Antrean Forward)
+- id                  : BIGINT UNSIGNED PK AUTO_INCREMENT
+- kategori            : ENUM('SANTRI', 'UTAP', 'SPP', 'BIAYA_LAIN')
+- tipe_sync           : ENUM('BACKFILL', 'SCHEDULED')
+- tapel               : VARCHAR(20) INDEX
+- jumlah_record       : INT UNSIGNED DEFAULT 0 (Jumlah transaksi yang ditarik)
+- last_synced_at      : TIMESTAMP INDEX (Cursor `updated_since` berikutnya)
+- payload_forward     : JSON NULL (Data terstruktur yang diteruskan ke VPS)
+- forwarded_at        : TIMESTAMP NULL INDEX (Terisi jika sukses masuk ke VPS)
+- forward_attempts    : TINYINT UNSIGNED DEFAULT 0
+- last_forward_error  : TEXT NULL
+- created_at          : TIMESTAMP
+- updated_at          : TIMESTAMP
+
+TABEL 2: `santri` (Master Identitas Santri)
+- id                  : BIGINT UNSIGNED PK AUTO_INCREMENT
+- nis                 : VARCHAR(30) UNIQUE
+- nama_santri         : VARCHAR(150)
+- vendor_updated_at   : TIMESTAMP NULL
+- created_at          : TIMESTAMP
+- updated_at          : TIMESTAMP
+
+TABEL 3: `bayar_utap` (Banyak Baris per NIS + Tapel — 1 Baris = 1 Angsuran)
+- id                  : BIGINT UNSIGNED PK AUTO_INCREMENT
+- id_transaksi        : VARCHAR(64) UNIQUE (Kunci unik bukti bayar/angsuran)
+- tapel               : VARCHAR(20) INDEX
+- nis                 : VARCHAR(30) INDEX
+- jumlah_utap         : DECIMAL(15,2) (Total kewajiban tagihan UTAP)
+- angsuran            : DECIMAL(15,2) (Nominal yang dibayar pada transaksi ini)
+- sisa_utap           : DECIMAL(15,2) (Sisa tagihan UTAP setelah angsuran ini)
+- status              : VARCHAR(30) (Contoh: Lunas, Belum Lunas)
+- tgl_bayar           : DATE (Tanggal pembayaran angsuran)
+- bank                : VARCHAR(50) NULL (Jalur/bank: bri, bni, bsi, dll.)
+- vendor_updated_at   : TIMESTAMP NULL
+- created_at          : TIMESTAMP
+- updated_at          : TIMESTAMP
+
+TABEL 4: `bayar_spp` (Banyak Baris per NIS + Tapel + Semester — 1 Baris = 1 Angsuran)
+- id                  : BIGINT UNSIGNED PK AUTO_INCREMENT
+- id_transaksi        : VARCHAR(64) UNIQUE (Kunci unik bukti bayar/angsuran)
+- tapel               : VARCHAR(20) INDEX
+- nis                 : VARCHAR(30) INDEX
+- semester            : VARCHAR(20) (Contoh: Ganjil, Genap)
+- jumlah_spp          : DECIMAL(15,2) (Total kewajiban tagihan SPP semester)
+- angsuran            : DECIMAL(15,2) (Nominal yang dibayar pada transaksi ini)
+- sisa_spp            : DECIMAL(15,2) (Sisa tagihan SPP setelah angsuran ini)
+- status              : VARCHAR(30) (Contoh: Lunas, Belum Lunas)
+- tgl_bayar           : DATE (Tanggal pembayaran angsuran)
+- bank                : VARCHAR(50) NULL (Jalur/bank: bri, bni, bsi, dll.)
+- vendor_updated_at   : TIMESTAMP NULL
+- created_at          : TIMESTAMP
+- updated_at          : TIMESTAMP
+
+TABEL 5: `bayar_lain` (Pembayaran Biaya Ujian, Wisuda, dll.)
+- id                  : BIGINT UNSIGNED PK AUTO_INCREMENT
+- id_transaksi        : VARCHAR(64) UNIQUE (Kunci unik bukti bayar)
+- tapel               : VARCHAR(20) INDEX
+- jenis_biaya         : VARCHAR(100) (Contoh: Biaya Ujian, Wisuda)
+- nis                 : VARCHAR(30) INDEX
+- jumlah_bayar        : DECIMAL(15,2)
+- status              : VARCHAR(30) (Contoh: Lunas, Belum Lunas)
+- tgl_bayar           : DATE (Tanggal pembayaran)
+- bank                : VARCHAR(50) NULL
+- vendor_updated_at   : TIMESTAMP NULL
+- created_at          : TIMESTAMP
+- updated_at          : TIMESTAMP
+
+--------------------------------------------------------------------------------
+4. KONTRAK 4 ENDPOINT GET YANG DIMINTA KE VENDOR
+--------------------------------------------------------------------------------
+Autentikasi Request ke Vendor :
+  Authorization: Bearer <vendor_api_token>
+  Accept: application/json
+  (Dari IP Statis GCP yang sudah masuk IP Whitelist & pengecualian rate-limit)
+
+Parameter Query Wajib pada Setiap Endpoint Vendor :
+  - `tapel`         : Wajib (misal `2026/2027`)
+  - `updated_since` : Opsional (format `YYYY-MM-DD HH:mm:ss` untuk tarik
+                      transaksi baru saja pada mode polling)
+  - `page` & `limit`: Opsional (untuk paginasi saat Backfill data awal)
+
+Daftar 4 Endpoint & Format Respons JSON yang Diharapkan dari Vendor :
+
+1) GET /api/santri
+   Respons JSON:
+   {
+     "status": true,
+     "data": [
+       { "nis": "2020.02.0909", "nama_santri": "OCHA PUTRI AWALIA", "updated_at": "2026-12-15 08:30:00" }
+     ]
+   }
+
+2) GET /api/bayar-utap (Riwayat Per Transaksi Angsuran UTAP)
+   Respons JSON:
+   {
+     "status": true,
+     "data": [
+       {
+         "id_transaksi": "TRX-UTAP-20261209-001",
+         "tapel": "2026/2027",
+         "nis": "2020.02.0909",
+         "nama_santri": "OCHA PUTRI AWALIA",
+         "jumlah_utap": 2275000,
+         "angsuran": 1325000,
+         "sisa_utap": 0,
+         "status": "Lunas",
+         "tgl_bayar": "2026-12-09",
+         "bank": "bri",
+         "updated_at": "2026-12-09 10:15:00"
+       }
+     ]
+   }
+
+3) GET /api/bayar-spp (Riwayat Per Transaksi Angsuran SPP)
+   Respons JSON:
+   {
+     "status": true,
+     "data": [
+       {
+         "id_transaksi": "TRX-SPP-20261210-005",
+         "tapel": "2026/2027",
+         "nis": "2020.02.0909",
+         "nama_santri": "OCHA PUTRI AWALIA",
+         "semester": "Ganjil",
+         "jumlah_spp": 1500000,
+         "angsuran": 750000,
+         "sisa_spp": 750000,
+         "status": "Belum Lunas",
+         "tgl_bayar": "2026-12-10",
+         "bank": "bsi",
+         "updated_at": "2026-12-10 14:20:05"
+       }
+     ]
+   }
+
+4) GET /api/bayar-lain (Riwayat Transaksi Biaya Lain)
+   Respons JSON:
+   {
+     "status": true,
+     "data": [
+       {
+         "id_transaksi": "TRX-LAIN-20261211-009",
+         "tapel": "2026/2027",
+         "jenis_biaya": "Biaya Ujian",
+         "nis": "2020.02.0909",
+         "nama_santri": "OCHA PUTRI AWALIA",
+         "jumlah_bayar": 250000,
+         "status": "Lunas",
+         "tgl_bayar": "2026-12-11",
+         "bank": "bni",
+         "updated_at": "2026-12-11 09:05:00"
+       }
+     ]
+   }
+
+*(Catatan: Jika `nama_santri` ikut disertakan pada respons UTAP/SPP/Biaya Lain,
+Laravel otomatis ikut memperbarui tabel `santri` sehingga pemanggilan
+`GET /api/santri` cukup dijalankan saat Backfill dan jadwal normal).*
+
+--------------------------------------------------------------------------------
+5. STRUKTUR DIREKTORI & STANDAR KODING LARAVEL
+--------------------------------------------------------------------------------
+app/
+├── Console/Commands/
+│   ├── TarikDataAwalCommand.php      # Perintah tarik data lama (sinkron:tarik-awal)
+│   ├── TarikDataBerkalaCommand.php   # Perintah tarik data baru (sinkron:tarik-berkala)
+│   └── KirimUlangGagalCommand.php    # Perintah kirim ulang gagal (sinkron:kirim-ulang)
+│
+├── Http/
+│   ├── Controllers/Api/
+│   │   ├── CekStatusController.php       # Endpoint GET /api/v1/health
+│   │   └── KontrolSinkronController.php  # Endpoint internal switch mode NORMAL/PEAK
+│   └── Middleware/
+│       └── CekTokenInternal.php          # Validasi IP VPS & X-Internal-Token
+│
+├── Models/
+│   ├── LogSinkronisasi.php           # Model tabel sync_logs
+│   ├── Santri.php                    # Model tabel santri
+│   ├── BayarUtap.php                 # Model tabel bayar_utap
+│   ├── BayarSpp.php                  # Model tabel bayar_spp
+│   └── BayarLain.php                 # Model tabel bayar_lain
+│
+└── Services/
+    ├── TarikVendorService.php        # HTTP GET ke 4 endpoint vendor & simpan ke DB GCP
+    └── KirimRegistrasiService.php    # HTTP POST meneruskan data dari GCP ke VPS Ujian
+
+Aturan Teknis Wajib:
+1. APP_DEBUG=false di production; semua controller mengembalikan respons
+   menggunakan `response()->json(...)` dan error pada `api/*` dirender sebagai
+   JSON melalui pengaturan bawaan `bootstrap/app.php`.
+2. Semua kredensial (Base URL & Token Vendor, URL & Internal Token VPS
+   Registrasi, interval polling) dibaca melalui `config/services.php`.
+3. Gunakan `Cache::lock('kunci_tarik_vendor', 30)` pada proses penarikan agar
+   worker 5–10 detik tidak pernah tumpang tindih jika server vendor melambat.
+4. Sediakan Feature Test lengkap menggunakan `Http::fake()` untuk skenario:
+   Backfill awal, Incremental Pull multi-angsuran UTAP/SPP (memastikan 2
+   angsuran pada NIS & Tapel sama tersimpan sebagai 2 baris terpisah tanpa
+   saling menimpa), anti-tumpuk lock, dan auto-retry saat VPS Registrasi down.
+
+--------------------------------------------------------------------------------
+6. INSTRUKSI / PROMPT UNTUK AI CODING ASSISTANT
+--------------------------------------------------------------------------------
+"Gunakan seluruh spesifikasi dalam file `rencana_final.txt` ini sebagai acuan
+mutlak untuk membangun proyek Laravel 11 API-only SPP Payment Gateway (Skema
+Pull API). Ikuti penamaan file dan struktur direktori berbahasa Indonesia pada
+bagian 5. Kerjakan secara bertahap dengan kode yang bersih, terstruktur
+(Service Pattern), tahan banting untuk polling 5–10 detik pada masa sibuk,
+menyimpan setiap angsuran sebagai baris terpisah berdasarkan `id_transaksi`
+unik, dan lengkapi dengan Feature Test menggunakan Http::fake() pada setiap
+fitur utama. Jangan ubah nama tabel, nama kolom, kunci unik, maupun kontrak 4
+endpoint vendor tanpa konfirmasi."
+
+## Standar Gaya Koding (Wajib Diikuti)
+- Tulis kode secara pragmatis dan langsung pada inti fungsi. Dilarang membuat pola Repository, Interface, atau DTO; cukup gunakan alur Command/Controller -> Service -> Eloquent Model.
+- Jangan menulis DocBlock (`/** ... */`) atau komentar pada fungsi yang maksudnya sudah jelas dari nama fungsi dan variabelnya. Tulis komentar singkat bahasa Indonesia hanya pada logika krusial (seperti penguncian proses/lock atau transaksi database).
+- Gunakan struktur perulangan `foreach` standar yang mudah dibaca daripada chaining Collection yang terlalu panjang.
+- Semua pesan log (`Log::info`, `Log::error`), pesan validasi, dan respons JSON harus menggunakan bahasa Indonesia yang singkat dan teknis.
+- Buat dokumentasi `README.md` yang ringkas tanpa emoji, fokus pada langkah instalasi, konfigurasi `.env`, dan perintah Artisan.
+================================================================================
