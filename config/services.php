@@ -43,8 +43,8 @@ return [
 
     'vps_registrasi' => [
         'url' => env('VPS_REGISTRASI_URL'),
-        'internal_token' => env('VPS_INTERNAL_TOKEN'),
-        'allowed_ips' => array_values(array_filter(array_map('trim', explode(',', (string) env('VPS_ALLOWED_IPS', '127.0.0.1'))))),
+        'internal_token' => env('INTERNAL_API_TOKEN', env('VPS_INTERNAL_TOKEN')),
+        'allowed_ips' => array_values(array_filter(array_map('trim', explode(',', (string) env('INTERNAL_ALLOWED_IPS', env('VPS_ALLOWED_IPS', '127.0.0.1')))))),
         'timeout' => (int) env('VPS_TIMEOUT', 10),
     ],
 

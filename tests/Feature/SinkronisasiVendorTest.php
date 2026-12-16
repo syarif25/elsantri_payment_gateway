@@ -321,4 +321,94 @@ class SinkronisasiVendorTest extends TestCase
             $lock->release();
         }
     }
+
+    public function test_fallback_status_otomatis_saat_vendor_utap_dan_spp_tidak_mengirim_status(): void
+    {
+        Http::fake([
+            'https://vendor.test/api/santri*' => Http::response(['status' => true, 'data' => []], 200),
+            'https://vendor.test/api/bayar-utap*' => Http::response([
+                'status' => true,
+                'data' => [
+                    [
+                        'id_transaksi' => 'TRX-UTAP-NOSTATUS-1',
+                        'tapel' => '2026/2027',
+                        'nis' => '2020.02.0888',
+                        'nama_santri' => 'SANTRI TANPA STATUS',
+                        'jumlah_utap' => 2000000,
+                        'angsuran' => 500000,
+                        'sisa_utap' => 1500000,
+                        'tgl_bayar' => '2026-12-15',
+                        'bank' => 'bri',
+                        'updated_at' => '2026-12-15 08:00:00',
+                    ],
+                    [
+                        'id_transaksi' => 'TRX-UTAP-NOSTATUS-2',
+                        'tapel' => '2026/2027',
+                        'nis' => '2020.02.0888',
+                        'nama_santri' => 'SANTRI TANPA STATUS',
+                        'jumlah_utap' => 2000000,
+                        'angsuran' => 1500000,
+                        'sisa_utap' => 0,
+                        'tgl_bayar' => '2026-12-16',
+                        'bank' => 'bsi',
+                        'updated_at' => '2026-12-16 08:00:00',
+                    ],
+                ],
+            ], 200),
+            'https://vendor.test/api/bayar-spp*' => Http::response([
+                'status' => true,
+                'data' => [
+                    [
+                        'id_transaksi' => 'TRX-SPP-NOSTATUS-1',
+                        'tapel' => '2026/2027',
+                        'nis' => '2020.02.0888',
+                        'nama_santri' => 'SANTRI TANPA STATUS',
+                        'semester' => 'Ganjil',
+                        'jumlah_spp' => 1500000,
+                        'angsuran' => 750000,
+                        'sisa_spp' => 750000,
+                        'tgl_bayar' => '2026-12-15',
+                        'bank' => 'bni',
+                        'updated_at' => '2026-12-15 09:00:00',
+                    ],
+                    [
+                        'id_transaksi' => 'TRX-SPP-NOSTATUS-2',
+                        'tapel' => '2026/2027',
+                        'nis' => '2020.02.0888',
+                        'nama_santri' => 'SANTRI TANPA STATUS',
+                        'semester' => 'Ganjil',
+                        'jumlah_spp' => 1500000,
+                        'angsuran' => 750000,
+                        'sisa_spp' => 0,
+                        'tgl_bayar' => '2026-12-16',
+                        'bank' => 'bri',
+                        'updated_at' => '2026-12-16 09:00:00',
+                    ],
+                ],
+            ], 200),
+            'https://vendor.test/api/bayar-lain*' => Http::response(['status' => true, 'data' => []], 200),
+            'https://vps.test/api/internal/sinkron-pembayaran' => Http::response(['status' => true], 200),
+        ]);
+
+        $this->artisan('sinkron:tarik-berkala', ['--tapel' => '2026/2027', '--mode' => 'NORMAL'])
+            ->assertExitCode(0);
+
+        $this->assertDatabaseHas('bayar_utap', [
+            'id_transaksi' => 'TRX-UTAP-NOSTATUS-1',
+            'status' => 'Belum Lunas',
+        ]);
+        $this->assertDatabaseHas('bayar_utap', [
+            'id_transaksi' => 'TRX-UTAP-NOSTATUS-2',
+            'status' => 'Lunas',
+        ]);
+
+        $this->assertDatabaseHas('bayar_spp', [
+            'id_transaksi' => 'TRX-SPP-NOSTATUS-1',
+            'status' => 'Belum Lunas',
+        ]);
+        $this->assertDatabaseHas('bayar_spp', [
+            'id_transaksi' => 'TRX-SPP-NOSTATUS-2',
+            'status' => 'Lunas',
+        ]);
+    }
 }

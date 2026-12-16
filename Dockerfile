@@ -1,0 +1,19 @@
+FROM php:8.3-fpm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    unzip \
+    curl \
+    libzip-dev \
+    libicu-dev \
+    supervisor \
+    && docker-php-ext-install -j$(nproc) pdo_mysql bcmath pcntl opcache zip intl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+WORKDIR /var/www/html
+
+COPY docker/supervisor/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
+
+CMD ["php-fpm"]

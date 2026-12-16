@@ -96,3 +96,26 @@ SINKRON_LIMIT_BACKFILL=100
 ```bash
 php artisan test
 ```
+
+## Menjalankan dengan Docker (BE + MariaDB)
+
+1. Pastikan konfigurasi database di `.env` mengarah ke service `db`:
+   ```env
+   DB_CONNECTION=mysql
+   DB_HOST=db
+   DB_PORT=3306
+   DB_DATABASE=spp_gateway
+   DB_USERNAME=spp_user
+   DB_PASSWORD=spp_password
+   ```
+2. Build dan jalankan seluruh container (`app`, `web`, `worker`, `db`):
+   ```bash
+   docker compose up -d --build
+   ```
+3. Jalankan migrasi database di dalam container `app`:
+   ```bash
+   docker compose exec app php artisan migrate
+   docker compose restart worker
+   ```
+4. Akses API melalui `http://localhost:8090/api/v1/health`, phpMyAdmin melalui `http://localhost:8091`, dan database MariaDB pada `127.0.0.1:3316`.
+
